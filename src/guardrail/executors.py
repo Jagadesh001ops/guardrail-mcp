@@ -6,7 +6,9 @@ Each executor returns a CommandResult. A non-zero exit code means ok=False.
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -61,8 +63,43 @@ def _check_plan_path(plan_file: str) -> None:
         raise ValueError("plan_file must not start with '-'")
 
 
-def run_terraform(call: ToolCall, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> CommandResult:
-    """Run a Terraform action. Arguments go in a list, never through a shell."""
+def _verified_plan_copy(plan_file: str, approved_files: Mapping[str, str | None], dest: Path) -> str:
+    """Copy the plan file into `dest` if its bytes still match the approved hash.
+
+    The file is read once, and the bytes that were checked are the bytes written,
+    so changing the original afterwards has no effect on what gets applied.
+    """
+    source = Path(plan_file).absolute()
+    expected = approved_files.get(str(source))
+    if expected is None:
+        raise ExecutionError(f"plan file was not there when the call was checked: {plan_file}")
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ExecutionError(f"plan file changed after it was checked: {plan_file}")
+    copy = dest / "tfplan"
+    copy.write_bytes(data)
+    return str(copy)
+
+
+def _run_terraform(argv: list[str], action: str, timeout: float) -> CommandResult:
+    try:
+        result = _run(argv, program="terraform", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return timeout_result(f"terraform {action}", timeout)
+
+    return format_result(result.returncode, result.stdout, result.stderr)
+
+
+def run_terraform(
+    call: ToolCall,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    approved_files: Mapping[str, str | None] | None = None,
+) -> CommandResult:
+    """Run a Terraform action. Arguments go in a list, never through a shell.
+
+    When approved_files is given, apply runs a private copy of the plan file after
+    checking it against the approved hash.
+    """
     if call.tool != "terraform":
         raise ValueError(f"run_terraform cannot execute tool {call.tool!r}")
     action = call.arguments.get("action")
@@ -76,8 +113,12 @@ def run_terraform(call: ToolCall, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> C
             raise ValueError("apply needs a saved plan file")
         _check_plan_path(plan_file)
         if not Path(plan_file).is_file():
-            raise ValueError(f"plan file not found: {plan_file}")
-        argv = ["terraform", "apply", "-input=false", "-no-color", plan_file]
+            raise ExecutionError(f"plan file not found: {plan_file}")
+        if approved_files is not None:
+            with tempfile.TemporaryDirectory(prefix="guardrail-plan-") as tmp:
+                copy = _verified_plan_copy(plan_file, approved_files, Path(tmp))
+                return _run_terraform(base + [copy], action, timeout)
+        argv = base + [plan_file]
     elif action == "plan" and plan_file:
         _check_plan_path(plan_file)
         argv = base + [f"-out={plan_file}"]
@@ -86,12 +127,7 @@ def run_terraform(call: ToolCall, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> C
             raise ValueError(f"plan_file is only used with plan and apply, not {action}")
         argv = base
 
-    try:
-        result = _run(argv, program="terraform", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return timeout_result(f"terraform {action}", timeout)
-
-    return format_result(result.returncode, result.stdout, result.stderr)
+    return _run_terraform(argv, action, timeout)
 
 
 SHELL_SANDBOX_MODES = {"docker", "none"}
@@ -115,7 +151,7 @@ def make_executor(
                 return _shell_in_sandbox(call, approved_files)
             return run_shell(call)
         if call.tool == "terraform":
-            return run_terraform(call)
+            return run_terraform(call, approved_files=approved_files)
         raise ValueError(f"no executor for tool {call.tool!r}")
 
     return execute

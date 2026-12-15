@@ -3,6 +3,7 @@
 Terraform is never actually run here: executor tests replace subprocess.run.
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from guardrail.executors import make_executor, run_terraform
-from guardrail.models import Decision, ToolCall
+from guardrail.models import Decision, ExecutionError, ToolCall
 from guardrail.policy import load_policy
 
 POLICY = Path(__file__).resolve().parent.parent / "policies" / "default.toml"
@@ -101,8 +102,50 @@ def test_apply_runs_the_saved_plan_file(recorder, tmp_path, monkeypatch):
 
 def test_apply_refuses_missing_plan_file(recorder, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError, match="not found"):
+    with pytest.raises(ExecutionError, match="not found"):
         run_terraform(tf("apply", "missing"))
+    assert recorder.argv is None
+
+
+def approved(path, content):
+    return {str(path): hashlib.sha256(content).hexdigest()}
+
+
+def test_apply_runs_a_copy_of_the_approved_plan(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    plan = tmp_path / "tfplan"
+    plan.write_bytes(b"reviewed plan")
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        plan.write_bytes(b"swapped while terraform starts")
+        seen["path"] = Path(argv[-1])
+        seen["bytes"] = seen["path"].read_bytes()
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    run_terraform(tf("apply", "tfplan"), approved_files=approved(plan, b"reviewed plan"))
+
+    assert seen["bytes"] == b"reviewed plan"
+    assert seen["path"] != plan
+    assert not seen["path"].exists()  # the copy is removed afterwards
+
+
+def test_apply_refuses_a_changed_plan_file(recorder, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    plan = tmp_path / "tfplan"
+    plan.write_bytes(b"a different plan")
+    with pytest.raises(ExecutionError, match="changed after it was checked"):
+        run_terraform(tf("apply", "tfplan"), approved_files=approved(plan, b"reviewed plan"))
+    assert recorder.argv is None
+
+
+def test_apply_refuses_a_plan_that_appeared_after_the_check(recorder, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    plan = tmp_path / "tfplan"
+    plan.write_bytes(b"plan")
+    with pytest.raises(ExecutionError, match="was not there"):
+        run_terraform(tf("apply", "tfplan"), approved_files={str(plan): None})  # hashed as missing
     assert recorder.argv is None
 
 
@@ -128,8 +171,6 @@ def test_plan_file_on_destroy_is_refused(recorder):
 
 
 def test_missing_terraform_is_an_execution_error(monkeypatch):
-    from guardrail.models import ExecutionError
-
     def missing(*a, **k):
         raise FileNotFoundError(2, "not found")
 
@@ -223,7 +264,9 @@ def test_server_runs_apply_only_after_a_person_approves(tmp_path, monkeypatch):
     thread.join()
 
     assert "applied" in result.content[0].text
-    assert ran == [["terraform", "apply", "-input=false", "-no-color", "tfplan"]]
+    (argv,) = ran
+    assert argv[:-1] == ["terraform", "apply", "-input=false", "-no-color"]
+    assert Path(argv[-1]).parent != tmp_path  # the verified copy, not the live file
 
 
 def test_server_refuses_apply_when_nobody_answers(tmp_path, monkeypatch):
