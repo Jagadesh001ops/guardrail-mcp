@@ -55,6 +55,11 @@ Settings come from environment variables:
 - `GUARDRAIL_AUDIT_LOG`: path to the audit log (default `logs/audit.jsonl`)
 - `GUARDRAIL_APPROVALS_DIR`: folder for approval requests (default `approvals/`)
 - `GUARDRAIL_APPROVAL_TIMEOUT`: seconds to wait for a decision (default `120`)
+- `GUARDRAIL_TERRAFORM_TIMEOUT`: seconds a Terraform run may take (default `1800`)
+
+## Terraform timeouts
+
+When a run exceeds the limit, Terraform is interrupted as if you pressed Ctrl+C, and gets 60 seconds to save its state and release the lock. Only if it ignores that is it killed, and the error then says to check the state. The agent's own tool-call timeout may be shorter than a long `apply`; the run continues, but the agent will not see the result.
 
 ## Shell sandbox
 
