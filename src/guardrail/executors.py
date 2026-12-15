@@ -7,6 +7,8 @@ Each executor returns a CommandResult. A non-zero exit code means ok=False.
 from __future__ import annotations
 
 import hashlib
+import os
+import signal
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
@@ -16,11 +18,62 @@ from guardrail.models import CommandResult, ExecutionError, ToolCall
 from guardrail.sandbox import run_in_sandbox
 
 DEFAULT_TIMEOUT_SECONDS = 30
+# Real Terraform runs take minutes, and stopping an apply midway can leave resources
+# half-made or the state locked, so Terraform gets a much longer limit than the shell.
+DEFAULT_TERRAFORM_TIMEOUT_SECONDS = 1800
+INTERRUPT_GRACE_SECONDS = 60
 TERRAFORM_ACTIONS = {"plan", "apply", "destroy"}
 
 
+def _interrupt(proc: subprocess.Popen) -> None:
+    """Ask a process to stop, the way Ctrl+C would."""
+    try:
+        proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+    except OSError:
+        pass  # no way to signal it; the caller kills it after the grace period
+
+
+def _run_interruptible(
+    argv: list[str], *, timeout: float, grace: float = INTERRUPT_GRACE_SECONDS
+) -> subprocess.CompletedProcess:
+    """Like subprocess.run, but on timeout interrupt first and kill only if that is ignored.
+
+    The raised TimeoutExpired carries the output, and `killed` says which way it ended.
+    """
+    # On Windows a process needs its own group to be sent CTRL_BREAK without hitting us too.
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,  # our stdin carries the MCP protocol
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=flags,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _interrupt(proc)
+            killed = False
+            try:
+                stdout, stderr = proc.communicate(timeout=grace)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                killed = True
+                stdout, stderr = proc.communicate()
+            expired = subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+            expired.killed = killed
+            raise expired from None
+        except BaseException:
+            proc.kill()
+            raise
+    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
 def _run(argv: list[str], program: str, timeout: float, **kwargs) -> subprocess.CompletedProcess:
-    """Run a program. Timeouts propagate to the caller; OS failures become ExecutionError."""
+    """Run a shell command. Timeouts propagate to the caller; OS failures become ExecutionError."""
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kwargs)
     except FileNotFoundError:
@@ -81,18 +134,35 @@ def _verified_plan_copy(plan_file: str, approved_files: Mapping[str, str | None]
     return str(copy)
 
 
+def terraform_timeout_result(action: str, expired: subprocess.TimeoutExpired) -> CommandResult:
+    if getattr(expired, "killed", False):
+        ending = "did not stop when asked and was killed; check the state and any lock before retrying"
+    else:
+        ending = "was asked to stop and did; check what it had already changed"
+    text = (
+        f"terraform {action} timed out after {expired.timeout} seconds and {ending}\n"
+        f"stdout:\n{expired.output or ''}stderr:\n{expired.stderr or ''}"
+    )
+    summary = "timed out and was killed" if getattr(expired, "killed", False) else "timed out"
+    return CommandResult(text=text, ok=False, summary=summary)
+
+
 def _run_terraform(argv: list[str], action: str, timeout: float) -> CommandResult:
     try:
-        result = _run(argv, program="terraform", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return timeout_result(f"terraform {action}", timeout)
+        result = _run_interruptible(argv, timeout=timeout)
+    except FileNotFoundError:
+        raise ExecutionError("terraform is not installed or not on PATH") from None
+    except OSError as exc:
+        raise ExecutionError(f"could not run terraform: {exc.strerror or exc}") from None
+    except subprocess.TimeoutExpired as expired:
+        return terraform_timeout_result(action, expired)
 
     return format_result(result.returncode, result.stdout, result.stderr)
 
 
 def run_terraform(
     call: ToolCall,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    timeout: float = DEFAULT_TERRAFORM_TIMEOUT_SECONDS,
     approved_files: Mapping[str, str | None] | None = None,
 ) -> CommandResult:
     """Run a Terraform action. Arguments go in a list, never through a shell.
@@ -135,6 +205,7 @@ SHELL_SANDBOX_MODES = {"docker", "none"}
 
 def make_executor(
     shell_sandbox: str = "docker",
+    terraform_timeout: float = DEFAULT_TERRAFORM_TIMEOUT_SECONDS,
 ) -> Callable[[ToolCall, Mapping[str, str | None] | None], CommandResult]:
     """Build the function that carries out allowed calls.
 
@@ -144,6 +215,8 @@ def make_executor(
     """
     if shell_sandbox not in SHELL_SANDBOX_MODES:
         raise ValueError(f"shell_sandbox must be one of {sorted(SHELL_SANDBOX_MODES)}, not {shell_sandbox!r}")
+    if not 0 < terraform_timeout < float("inf"):
+        raise ValueError(f"terraform_timeout must be a positive number of seconds, not {terraform_timeout!r}")
 
     def execute(call: ToolCall, approved_files: Mapping[str, str | None] | None = None) -> CommandResult:
         if call.tool == "shell":
@@ -151,7 +224,7 @@ def make_executor(
                 return _shell_in_sandbox(call, approved_files)
             return run_shell(call)
         if call.tool == "terraform":
-            return run_terraform(call, approved_files=approved_files)
+            return run_terraform(call, timeout=terraform_timeout, approved_files=approved_files)
         raise ValueError(f"no executor for tool {call.tool!r}")
 
     return execute

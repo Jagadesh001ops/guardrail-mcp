@@ -16,7 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from guardrail.approvals import ApprovalStore
 from guardrail.audit import AuditLog
-from guardrail.executors import make_executor
+from guardrail.executors import DEFAULT_TERRAFORM_TIMEOUT_SECONDS, make_executor
 from guardrail.gateway import DEFAULT_APPROVAL_TIMEOUT_SECONDS, Gateway, Outcome
 from guardrail.models import ExecutionError, ToolCall
 from guardrail.policy import load_policy
@@ -80,6 +80,7 @@ def make_gateway(
     approvals_dir: str | Path | None = None,
     approval_timeout: float | None = None,
     shell_sandbox: str | None = None,
+    terraform_timeout: float | None = None,
 ) -> Gateway:
     policy_path = policy_path or os.environ.get("GUARDRAIL_POLICY", DEFAULT_POLICY_PATH)
     audit_path = audit_path or os.environ.get("GUARDRAIL_AUDIT_LOG", DEFAULT_AUDIT_PATH)
@@ -89,13 +90,17 @@ def make_gateway(
         approval_timeout = float(
             os.environ.get("GUARDRAIL_APPROVAL_TIMEOUT", DEFAULT_APPROVAL_TIMEOUT_SECONDS)
         )
+    if terraform_timeout is None:
+        terraform_timeout = float(
+            os.environ.get("GUARDRAIL_TERRAFORM_TIMEOUT", DEFAULT_TERRAFORM_TIMEOUT_SECONDS)
+        )
     if shell_sandbox == "none":
         # Writing to stderr keeps stdout free for the MCP protocol.
         sys.stderr.write("WARNING: GUARDRAIL_SHELL_SANDBOX=none; shell commands run on this machine.\n")
     return Gateway(
         load_policy(policy_path),
         AuditLog(audit_path),
-        executor=make_executor(shell_sandbox),
+        executor=make_executor(shell_sandbox, terraform_timeout),
         approvals=ApprovalStore(approvals_dir),
         approval_timeout=approval_timeout,
     )
