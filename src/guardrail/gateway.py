@@ -23,17 +23,20 @@ from guardrail.audit import AuditLog
 from guardrail.models import CommandResult, Decision, ExecutionError, ToolCall
 from guardrail.policy import Policy, Verdict
 from guardrail.scripts import fingerprint as _fingerprint_arguments
+from guardrail.scripts import plan_fingerprint
 
 FileHashes = dict[str, "str | None"]
 
-# An executor receives the call and the hashes of the script files it is allowed to run.
+# An executor receives the call and the hashes of the files it is allowed to run.
 Executor = Callable[[ToolCall, FileHashes], CommandResult]
 
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 120.0
 
 
 def fingerprint_call(call: ToolCall) -> FileHashes:
-    """Hashes of the script files a call will run (empty for non-shell calls)."""
+    """Hashes of the files a call will run: shell scripts, or a Terraform plan file."""
+    if call.tool == "terraform":
+        return plan_fingerprint(call.arguments)
     return _fingerprint_arguments(call.arguments)
 
 

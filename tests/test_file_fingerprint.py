@@ -6,7 +6,7 @@ import pytest
 
 from guardrail.approvals import APPROVED, ApprovalStore
 from guardrail.audit import AuditLog
-from guardrail.gateway import Gateway
+from guardrail.gateway import Gateway, fingerprint_call
 from guardrail.models import CommandResult, Decision, ToolCall
 from guardrail.policy import Policy, Rule
 from guardrail.scripts import fingerprint, referenced_files
@@ -193,3 +193,47 @@ def test_cli_list_shows_the_file_and_its_hash(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "deploy.sh" in out
     assert sha("echo deploy")[:16] in out
+
+
+# --- Terraform plan files ---
+
+
+def tf_call(action, plan_file=None):
+    return ToolCall(tool="terraform", arguments={"action": action, "plan_file": plan_file})
+
+
+def test_apply_fingerprints_its_plan_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tfplan").write_text("plan", encoding="utf-8")
+
+    assert fingerprint_call(tf_call("apply", "tfplan")) == {str(tmp_path / "tfplan"): sha("plan")}
+    assert fingerprint_call(tf_call("apply", "missing")) == {str(tmp_path / "missing"): None}
+
+
+@pytest.mark.parametrize("action, plan_file", [("plan", "tfplan"), ("plan", None), ("destroy", None), ("apply", None)])
+def test_other_terraform_calls_have_no_files(action, plan_file):
+    assert fingerprint_call(tf_call(action, plan_file)) == {}
+
+
+def test_plan_file_swapped_after_request_is_refused(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tfplan").write_text("reviewed plan", encoding="utf-8")
+    store = ApprovalStore(tmp_path / "approvals")
+    executor = Recorder()
+
+    def swap_then_approve(seconds):
+        (tmp_path / "tfplan").write_text("a different plan", encoding="utf-8")
+        approve_now(store, None)
+
+    gateway = Gateway(
+        Policy(rules=(), default_decision=Decision.ESCALATE),
+        AuditLog(tmp_path / "audit.jsonl"),
+        executor,
+        approvals=store,
+        sleep=swap_then_approve,
+    )
+    outcome = gateway.handle(tf_call("apply", "tfplan"))
+
+    assert outcome.decision == Decision.BLOCK
+    assert "a file changed after approval" in outcome.reason
+    assert executor.calls == []

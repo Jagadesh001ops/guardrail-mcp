@@ -32,6 +32,8 @@ Known gaps in the shell rules: they look at command text, not what a command doe
 
 **Script files and approval.** When a call needs approval, the request records the SHA-256 hash of each script file it will run (`guardrail-approvals list` shows them). After approval, the gateway hashes the files again and refuses the call if any of them changed.
 
+**Terraform plan files and approval.** A request for `terraform apply` records the hash of the saved plan file in the same way, and the call is refused if the file changed after the request. Terraform is then given a private copy whose bytes match the approved hash, never the live file. To review a plan, run `terraform show <plan file>` while the request is waiting.
+
 **Script files in the sandbox.** The container cannot see your files, so approved scripts are copied in. Each script is read once, its bytes are checked against the approved hash, and the verified copy is mounted read-only as `/work`. The container never sees the live file, so the file cannot change between the check and the run. This means:
 - Only scripts inside the working directory can run. A path outside it, or using `..`, is refused.
 - A script can use `/tmp` for scratch space, but `/work` is read-only.
@@ -67,7 +69,7 @@ Shell commands run in a new Docker container for each call, with no network, a r
 
 - The sandbox is only as strong as Docker and its configuration. It is not a substitute for keeping sensitive data off the machine.
 - While an escalated call waits, that tool call is blocked. Other calls may queue behind it.
-- A saved plan file counts as reviewed once a person approves the apply. The guardrail does not check the plan's contents.
+- A saved plan file counts as reviewed once a person approves the apply. The guardrail does not check the plan's contents. Only the plan file is hashed, not the providers and modules Terraform has downloaded.
 
 ## Decisions
 

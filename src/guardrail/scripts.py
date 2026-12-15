@@ -1,10 +1,11 @@
-"""Files that an escalated shell command will run, and their SHA-256 hashes.
+"""Files that a tool call will run, and their SHA-256 hashes.
+
+That means script files named by a shell command, and the saved plan file of a
+`terraform apply`.
 
 An approval records these hashes. The gateway computes them again after approval
-and refuses the call if any file changed in between.
-
-Only host execution can run these files. The Docker sandbox cannot see host files,
-so a script-file command fails there before it could run anything.
+and refuses the call if any file changed in between. The executors that work on a
+copy (the Docker sandbox and Terraform apply) check the copy against them too.
 """
 
 from __future__ import annotations
@@ -63,3 +64,15 @@ def fingerprint(arguments: Mapping[str, Any]) -> dict[str, str | None]:
         path = Path(written).absolute()
         result[str(path)] = _sha256(path)
     return result
+
+
+def plan_fingerprint(arguments: Mapping[str, Any]) -> dict[str, str | None]:
+    """Map the saved plan file of a `terraform apply` to its SHA-256, or None if it does not exist.
+
+    Other actions give an empty map: `plan` writes its plan file, so there is nothing to check yet.
+    """
+    plan_file = arguments.get("plan_file")
+    if arguments.get("action") != "apply" or not isinstance(plan_file, str) or not plan_file:
+        return {}
+    path = Path(plan_file).absolute()
+    return {str(path): _sha256(path)}
