@@ -1,6 +1,6 @@
 """Terraform rules, executor argv, and the policy/server behaviour for the terraform tool.
 
-Terraform is never actually run here: executor tests replace subprocess.run.
+Terraform is never actually run here: executor tests replace the process runner.
 """
 
 import hashlib
@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from guardrail import executors
 from guardrail.executors import make_executor, run_terraform
 from guardrail.models import Decision, ExecutionError, ToolCall
 from guardrail.policy import load_policy
@@ -79,7 +80,7 @@ class Recorder:
 @pytest.fixture
 def recorder(monkeypatch):
     rec = Recorder()
-    monkeypatch.setattr(subprocess, "run", rec)
+    monkeypatch.setattr(executors, "_run_interruptible", rec)
     return rec
 
 
@@ -123,7 +124,7 @@ def test_apply_runs_a_copy_of_the_approved_plan(tmp_path, monkeypatch):
         seen["bytes"] = seen["path"].read_bytes()
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(executors, "_run_interruptible", fake_run)
     run_terraform(tf("apply", "tfplan"), approved_files=approved(plan, b"reviewed plan"))
 
     assert seen["bytes"] == b"reviewed plan"
@@ -174,7 +175,7 @@ def test_missing_terraform_is_an_execution_error(monkeypatch):
     def missing(*a, **k):
         raise FileNotFoundError(2, "not found")
 
-    monkeypatch.setattr(subprocess, "run", missing)
+    monkeypatch.setattr(executors, "_run_interruptible", missing)
     with pytest.raises(ExecutionError, match="terraform is not installed or not on PATH"):
         run_terraform(tf("plan"))
 
@@ -200,7 +201,7 @@ def test_server_refuses_destroy_and_audits_it(tmp_path, monkeypatch):
     def must_not_run(*args, **kwargs):
         raise AssertionError("terraform must not be run for a blocked call")
 
-    monkeypatch.setattr(subprocess, "run", must_not_run)
+    monkeypatch.setattr(executors, "_run_interruptible", must_not_run)
     audit_path = tmp_path / "audit.jsonl"
     server = build_server(make_gateway(POLICY, audit_path))
 
@@ -219,7 +220,7 @@ def test_server_refuses_apply_without_plan(tmp_path, monkeypatch):
 
     from guardrail.server import build_server, make_gateway
 
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")))
+    monkeypatch.setattr(executors, "_run_interruptible", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")))
     server = build_server(make_gateway(POLICY, tmp_path / "audit.jsonl"))
 
     with pytest.raises(ToolError, match="BLOCKED: terraform apply requires a saved plan"):
@@ -243,7 +244,7 @@ def test_server_runs_apply_only_after_a_person_approves(tmp_path, monkeypatch):
         ran.append(argv)
         return subprocess.CompletedProcess(argv, 0, stdout="applied\n", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(executors, "_run_interruptible", fake_run)
     approvals_dir = tmp_path / "approvals"
     server = build_server(
         make_gateway(POLICY, tmp_path / "audit.jsonl", approvals_dir=approvals_dir, approval_timeout=10)
@@ -278,7 +279,7 @@ def test_server_refuses_apply_when_nobody_answers(tmp_path, monkeypatch):
 
     (tmp_path / "tfplan").write_text("plan")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")))
+    monkeypatch.setattr(executors, "_run_interruptible", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")))
     server = build_server(
         make_gateway(POLICY, tmp_path / "audit.jsonl", approvals_dir=tmp_path / "approvals", approval_timeout=0.5)
     )
@@ -297,7 +298,7 @@ def test_server_reports_missing_terraform_as_a_clear_error(tmp_path, monkeypatch
     def missing(*a, **k):
         raise FileNotFoundError(2, "not found")
 
-    monkeypatch.setattr(subprocess, "run", missing)
+    monkeypatch.setattr(executors, "_run_interruptible", missing)
     audit_path = tmp_path / "audit.jsonl"
     server = build_server(make_gateway(POLICY, audit_path, approvals_dir=tmp_path / "approvals"))
 
