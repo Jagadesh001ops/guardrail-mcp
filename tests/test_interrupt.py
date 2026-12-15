@@ -70,3 +70,30 @@ def test_timed_out_terraform_says_how_it_ended(monkeypatch, killed, words):
     assert result.ok is False
     assert result.summary.startswith("timed out")
     assert words in result.text and "partial" in result.text
+
+
+@pytest.mark.parametrize("env, expected", [(None, 1800), ("7200", 7200)])
+def test_terraform_timeout_comes_from_the_environment(monkeypatch, tmp_path, env, expected):
+    from guardrail.server import make_gateway
+
+    if env is None:
+        monkeypatch.delenv("GUARDRAIL_TERRAFORM_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("GUARDRAIL_TERRAFORM_TIMEOUT", env)
+    seen = []
+
+    def fake(argv, *, timeout):
+        seen.append(timeout)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(executors, "_run_interruptible", fake)
+    gateway = make_gateway("policies/default.toml", tmp_path / "audit.jsonl", tmp_path / "approvals")
+    gateway.handle(ToolCall("terraform", {"action": "plan"}))
+
+    assert seen == [expected]
+
+
+@pytest.mark.parametrize("bad", [0, -5, float("nan"), float("inf")])
+def test_terraform_timeout_must_be_positive(bad):
+    with pytest.raises(ValueError, match="positive number"):
+        executors.make_executor("none", bad)

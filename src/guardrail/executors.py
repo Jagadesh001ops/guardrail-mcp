@@ -205,6 +205,7 @@ SHELL_SANDBOX_MODES = {"docker", "none"}
 
 def make_executor(
     shell_sandbox: str = "docker",
+    terraform_timeout: float = DEFAULT_TERRAFORM_TIMEOUT_SECONDS,
 ) -> Callable[[ToolCall, Mapping[str, str | None] | None], CommandResult]:
     """Build the function that carries out allowed calls.
 
@@ -214,6 +215,8 @@ def make_executor(
     """
     if shell_sandbox not in SHELL_SANDBOX_MODES:
         raise ValueError(f"shell_sandbox must be one of {sorted(SHELL_SANDBOX_MODES)}, not {shell_sandbox!r}")
+    if not 0 < terraform_timeout < float("inf"):
+        raise ValueError(f"terraform_timeout must be a positive number of seconds, not {terraform_timeout!r}")
 
     def execute(call: ToolCall, approved_files: Mapping[str, str | None] | None = None) -> CommandResult:
         if call.tool == "shell":
@@ -221,7 +224,7 @@ def make_executor(
                 return _shell_in_sandbox(call, approved_files)
             return run_shell(call)
         if call.tool == "terraform":
-            return run_terraform(call, approved_files=approved_files)
+            return run_terraform(call, timeout=terraform_timeout, approved_files=approved_files)
         raise ValueError(f"no executor for tool {call.tool!r}")
 
     return execute
